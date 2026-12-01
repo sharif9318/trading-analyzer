@@ -102,6 +102,7 @@ bool BackfillSymbol(const string symbol)
 
       MqlTick ticks[];
       int copied = -1;
+      int copy_error = 0;
       for(int attempt = 1; attempt <= 5; attempt++)
         {
          ResetLastError();
@@ -112,27 +113,32 @@ bool BackfillSymbol(const string symbol)
             chunk_from,
             chunk_to
          );
+         copy_error = GetLastError();
 
-         if(copied >= 0)
+         // A timeout can return a non-negative count with incomplete history.
+         if(copied >= 0 && copy_error == 0)
             break;
 
          PrintFormat(
-            "Tick history is synchronizing for %s. Attempt %d, error: %d",
+            "Tick history is incomplete for %s. Attempt %d, copied: %d, error: %d",
             symbol,
             attempt,
-            GetLastError()
+            copied,
+            copy_error
          );
-         Sleep(1000);
+         if(attempt < 5)
+            Sleep(1000);
         }
 
-      if(copied < 0)
+      if(copied < 0 || copy_error != 0)
         {
          PrintFormat(
-            "CopyTicksRange failed for %s from %I64u to %I64u. Error: %d",
+            "CopyTicksRange incomplete for %s from %I64u to %I64u. Copied: %d, error: %d",
             symbol,
             chunk_from,
             chunk_to,
-            GetLastError()
+            copied,
+            copy_error
          );
          return(false);
         }
