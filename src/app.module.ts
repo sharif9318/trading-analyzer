@@ -10,6 +10,7 @@ import { AddEconomicEventCoverageGaps1784772000000 } from './database/migrations
 import { AddEventSpecificEconomicEventGaps1784775600000 } from './database/migrations/1784775600000-add-event-specific-economic-event-gaps';
 import { CreateInstrumentCatalog1784862000000 } from './database/migrations/1784862000000-create-instrument-catalog';
 import { AddInstrumentExecutionSpecs1784948400000 } from './database/migrations/1784948400000-add-instrument-execution-specs';
+import { DistinguishSpreadObservationKind1785034800000 } from './database/migrations/1785034800000-distinguish-spread-observation-kind';
 import { MarketDataModule } from './market-data/market-data.module';
 
 @Module({
@@ -32,6 +33,7 @@ import { MarketDataModule } from './market-data/market-data.module';
           AddEventSpecificEconomicEventGaps1784775600000,
           CreateInstrumentCatalog1784862000000,
           AddInstrumentExecutionSpecs1784948400000,
+          DistinguishSpreadObservationKind1785034800000,
         ],
         retryAttempts: 10,
         retryDelay: 3000,

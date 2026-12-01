@@ -113,7 +113,7 @@ export class BacktestService {
         sameBarStopAndTarget:
           GOLD_SESSION_BREAKOUT_RULES.sameBarStopAndTarget,
         transactionCost:
-          'exact-entry-M15-spread-with-window-p75-fallback',
+          'historical-tick-at-entry-millisecond-no-fallback',
       },
       marketDataIdentity: {
         source: newestM15.source,
@@ -279,7 +279,7 @@ export class BacktestService {
         positionPolicy: 'one-position-per-symbol',
         transactionCost:
           request.costModel === 'historical-spread'
-            ? 'exact-entry-M15-spread-with-window-p75-fallback'
+            ? 'historical-tick-at-entry-millisecond-no-fallback'
             : 'fixed-round-trip-basis-points',
       },
       pooledCostCoverage: summarizeCostCoverage(
@@ -329,50 +329,74 @@ export class BacktestService {
       );
     }
 
+    // A bucket label does not establish when its spread was observable.
+    // Until entries and exits are modeled with ticks, use only genuine
+    // historical tick observations exactly at the simulated entry instant.
+    // Live timestamps are second precision and historical-bar timestamps
+    // are reconstructed, so neither proves a millisecond-precise match.
     const spreadByOpenTime = new Map<number, CostResolution>();
     for (const row of validRows) {
-      spreadByOpenTime.set(Number(row.bucketOpenTime), {
+      if (
+        row.ingestionKind !== 'historical-tick' ||
+        row.bucketOpenTime == null ||
+        row.observedAtMsc == null ||
+        String(row.bucketOpenTime).trim() === '' ||
+        String(row.observedAtMsc).trim() === ''
+      ) {
+        continue;
+      }
+      const bucketOpenTime = Number(row.bucketOpenTime);
+      const observedAtMsc = Number(row.observedAtMsc);
+      const entryTimeMsc = bucketOpenTime * 1000;
+      if (
+        !Number.isSafeInteger(bucketOpenTime) ||
+        bucketOpenTime < 0 ||
+        !Number.isSafeInteger(entryTimeMsc) ||
+        !Number.isSafeInteger(observedAtMsc) ||
+        observedAtMsc !== entryTimeMsc
+      ) {
+        continue;
+      }
+      if (spreadByOpenTime.has(bucketOpenTime)) {
+        throw new BadRequestException(
+          `${symbol} has duplicate exact spread evidence for entry ${bucketOpenTime}`,
+        );
+      }
+      spreadByOpenTime.set(bucketOpenTime, {
         costBps: row.spreadBps,
-        source:
-          row.ingestionKind === 'live'
-            ? 'live-spread'
-            : 'historical-spread',
+        source: 'historical-spread',
       });
     }
-    const fallbackP75Bps = percentile(
-      validRows.map((row) => row.spreadBps),
-      0.75,
-    );
+
+    if (!spreadByOpenTime.size) {
+      throw new BadRequestException(
+        `${symbol} has no historical tick spreads observed at an M15 bucket open; ` +
+          'cannot run a timestamp-safe historical-spread backtest',
+      );
+    }
 
     return {
-      resolver: (entryTime: number): CostResolution =>
-        spreadByOpenTime.get(entryTime) ?? {
-          costBps: fallbackP75Bps,
-          source: 'fallback-p75',
-        },
+      resolver: (entryTime: number): CostResolution => {
+        const cost = spreadByOpenTime.get(entryTime);
+        if (!cost) {
+          throw new BadRequestException(
+            `${symbol} has no historical tick spread at simulated entry ${entryTime}; ` +
+              'cannot calculate a timestamp-safe cost for this trade',
+          );
+        }
+        return cost;
+      },
       metadata: {
         model: 'historical-spread',
         timeframe: 'PERIOD_M15',
-        matching: 'exact-entry-bucket',
+        matching: 'historical-tick-exact-entry-millisecond',
         observationsInWindow: validRows.length,
+        timestampEligibleObservations: spreadByOpenTime.size,
         oldestObservationTime: Number(validRows[0].bucketOpenTime),
         newestObservationTime: Number(validRows.at(-1)!.bucketOpenTime),
-        fallback: 'window-p75',
-        fallbackP75Bps: round(fallbackP75Bps),
+        fallback: 'disabled',
+        limitation: 'timing-gate-only-not-verified-tick-execution',
       },
     };
   }
-}
-
-function percentile(values: number[], rank: number): number {
-  const sorted = [...values].sort((left, right) => left - right);
-  const index = Math.max(
-    0,
-    Math.min(sorted.length - 1, Math.ceil(rank * sorted.length) - 1),
-  );
-  return sorted[index];
-}
-
-function round(value: number): number {
-  return Math.round(value * 10000) / 10000;
 }

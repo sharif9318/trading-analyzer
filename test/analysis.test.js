@@ -171,42 +171,97 @@ test('entry cost gate includes the boundary and rejects higher costs', () => {
   assert.equal(passesEntryCostGate(0.25001, 0.25), false);
 });
 
-test('historical cost resolver matches exact buckets and labels P75 fallback', async () => {
-  const spreadRepository = {
-    find: async () => [
-      {
-        bucketOpenTime: '0',
-        spreadBps: 1,
-        ingestionKind: 'historical-tick',
-      },
-      {
-        bucketOpenTime: '900',
-        spreadBps: 2,
-        ingestionKind: 'live',
-      },
-    ],
+function spreadRow(bucket, observedAtMsc, spreadBps, ingestionKind = 'historical-tick') {
+  return {
+    bucketOpenTime: String(bucket),
+    observedAtMsc,
+    spreadBps,
+    ingestionKind,
   };
-  const service = new BacktestService({}, spreadRepository);
-  const dynamicCost = await service.buildHistoricalCostResolver(
+}
+
+async function historicalResolver(rows) {
+  const service = new BacktestService({}, { find: async () => rows });
+  return service.buildHistoricalCostResolver(
     'TEST',
     'XM-MT5',
     'TEST-SERVER',
-    [candle(0), candle(900), candle(1800)],
+    [candle(0), candle(900), candle(1800), candle(2700)],
   );
+}
 
-  assert.deepEqual(dynamicCost.resolver(0), {
+test('historical cost requires an actual tick at the exact entry millisecond', async () => {
+  const resolver = await historicalResolver([
+    spreadRow(0, '0', 1),
+    spreadRow(900, '900004', 2),
+    spreadRow(1800, '2110044', 3),
+    spreadRow(2700, '2700000', 4),
+  ]);
+
+  assert.deepEqual(resolver.resolver(0), {
     costBps: 1,
     source: 'historical-spread',
   });
-  assert.deepEqual(dynamicCost.resolver(900), {
-    costBps: 2,
-    source: 'live-spread',
+  assert.deepEqual(resolver.resolver(2700), {
+    costBps: 4,
+    source: 'historical-spread',
   });
-  assert.deepEqual(dynamicCost.resolver(1800), {
-    costBps: 2,
-    source: 'fallback-p75',
+  assert.throws(() => resolver.resolver(900), /no historical tick spread at simulated entry/);
+  assert.throws(() => resolver.resolver(1800), /no historical tick spread at simulated entry/);
+  assert.equal(resolver.metadata.timestampEligibleObservations, 2);
+  assert.equal(resolver.metadata.fallback, 'disabled');
+});
+
+test('historical cost refuses an entire window when every tick is later than its bucket', async () => {
+  await assert.rejects(
+    historicalResolver([
+      spreadRow(0, '4', 1),
+      spreadRow(900, '902022', 2),
+      spreadRow(1800, '2110044', 3),
+    ]),
+    /no historical tick spreads observed at an M15 bucket open/,
+  );
+});
+
+test('a missing spread never falls back to a percentile that includes future data', async () => {
+  const resolver = await historicalResolver([
+    spreadRow(0, '0', 1),
+    spreadRow(1800, '1800000', 100),
+  ]);
+
+  assert.throws(() => resolver.resolver(900), /no historical tick spread at simulated entry/);
+  assert.deepEqual(resolver.resolver(0), {
+    costBps: 1,
+    source: 'historical-spread',
   });
-  assert.equal(dynamicCost.metadata.fallbackP75Bps, 2);
+  assert.equal('fallbackP75Bps' in resolver.metadata, false);
+});
+
+test('coarse live and reconstructed bar timestamps are not treated as exact ticks', async () => {
+  const resolver = await historicalResolver([
+    spreadRow(0, '0', 1),
+    spreadRow(900, '900000', 2, 'live'),
+    spreadRow(1800, '1800000', 3, 'historical-bar'),
+  ]);
+
+  assert.throws(() => resolver.resolver(900), /no historical tick spread at simulated entry/);
+  assert.throws(() => resolver.resolver(1800), /no historical tick spread at simulated entry/);
+  assert.equal(resolver.metadata.timestampEligibleObservations, 1);
+});
+
+test('malformed, missing, non-finite, or duplicate timestamp evidence fails closed', async () => {
+  for (const row of [
+    spreadRow(0, null, 1),
+    spreadRow(0, '', 1),
+    spreadRow(0, 'NaN', 1),
+    spreadRow(0, '0', Number.NaN),
+  ]) {
+    await assert.rejects(historicalResolver([row]), /no valid PERIOD_M15 spread|no historical tick spreads/);
+  }
+  await assert.rejects(
+    historicalResolver([spreadRow(900, '900000', 1), spreadRow(900, '900000', 2)]),
+    /duplicate exact spread evidence/,
+  );
 });
 
 test('spread calibration reports midpoint-relative basis points', () => {
@@ -397,6 +452,53 @@ test('gold session breakout enters next bar once and charges historical spread',
   assert.equal(report.costCoverage.matchPercent, 100);
   assert.equal(report.sessionDiagnostics.enteredTrades, 1);
   assert.equal(GOLD_SESSION_BREAKOUT_RULES.tradesPerBrokerDay, 1);
+});
+
+test('gold backtest service refuses a late entry quote and accepts an exact historical tick', async () => {
+  const dayStart = Date.UTC(2026, 0, 5) / 1000;
+  const signalTime = dayStart + 8 * 3600;
+  const entryTime = signalTime + 900;
+  const candles = Array.from({ length: 92 }, (_, index) => {
+    const openTime = dayStart + index * 900;
+    const prices = index === 32
+      ? { open: 100, high: 103, low: 99.8, close: 102 }
+      : index === 33
+        ? { open: 102, high: 102.2, low: 101.8, close: 102 }
+        : { open: 100, high: 100.5, low: 99.5, close: 100 };
+    return {
+      ...candle(openTime, prices),
+      source: 'XM-MT5',
+      server: 'TEST-SERVER',
+      timeframe: 'PERIOD_M15',
+      symbol: 'GOLD#',
+    };
+  });
+  const request = {
+    maxM15Bars: 1000,
+    minimumSpreadMatchPercent: 95,
+    trainFraction: 0.7,
+    riskPerTradePercent: 1,
+  };
+  const rows = [
+    spreadRow(signalTime, String(signalTime * 1000), 1),
+    spreadRow(entryTime, String(entryTime * 1000 + 4), 2),
+  ];
+  const service = new BacktestService(
+    { find: async () => candles },
+    { find: async () => rows },
+  );
+
+  await assert.rejects(
+    service.runGoldSessionBreakout(request),
+    /no historical tick spread at simulated entry/,
+  );
+
+  rows[1].observedAtMsc = String(entryTime * 1000);
+  const report = await service.runGoldSessionBreakout(request);
+  assert.equal(report.executionCostData.fallback, 'disabled');
+  assert.equal(report.executionCostData.timestampEligibleObservations, 2);
+  assert.equal(report.symbols[0].recentTradeSample.length, 1);
+  assert.equal(report.symbols[0].recentTradeSample[0].costBps, 2);
 });
 
 test('gold session breakout requires a closing-price break, not a wick', () => {

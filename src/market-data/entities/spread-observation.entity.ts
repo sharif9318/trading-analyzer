@@ -8,12 +8,13 @@ import {
 } from 'typeorm';
 
 @Entity({ name: 'spread_observations' })
-@Unique('uq_spread_observation_bucket', [
+@Unique('uq_spread_observation_bucket_kind', [
   'source',
   'server',
   'symbol',
   'timeframe',
   'bucketOpenTime',
+  'ingestionKind',
 ])
 @Index('idx_spread_observations_lookup', [
   'symbol',

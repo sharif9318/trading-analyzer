@@ -12,9 +12,9 @@ trading code in this phase.
 Phase 5 adds a deterministic research backtest. It is a fixed baseline for
 falsification, not a recommendation engine. Phase 5.2 adds idempotent
 historical XM tick-spread backfill so execution-cost research does not depend
-on waiting weeks for live samples. Phase 5.3 applies the exact spread from each
-trade's M15 entry bucket, exposes fallback usage, and refuses to accept a
-strategy conclusion when exact spread coverage is below the configured gate.
+on waiting weeks for live samples. Phase 5.3 originally matched costs by M15
+entry bucket and used a full-window fallback. That matching has been replaced
+by the conservative timestamp gate described below.
 Phase 5.4 adds Strategy V2A as a separate confirmation hypothesis while
 preserving V1 unchanged as the rejected baseline.
 Phase 5.5 adds an independent MetaTrader economic-calendar dataset, integrity
@@ -141,6 +141,12 @@ coverage gates. `liveValidationReady` is stricter: all 27 must also fit the
 $60 account at minimum volume under the preregistered margin and sizing
 granularity limits. Phase 5.8B does not place orders and does not yet run a
 strategy backtest.
+
+Spread coverage counts distinct existing candle buckets with at least one
+positive, finite spread record of any ingestion kind. It includes reconstructed bar spreads;
+it is not a test of actual entry-time quotes. Neither preflight readiness flag
+proves that a particular strategy's historical cost or tick-level execution
+is valid. The historical-spread backtest retains its separate strict gate.
 
 ## Phase 5.8A: discover the exact XM universe
 
@@ -401,13 +407,21 @@ per symbol, inspect midpoint-relative spread costs:
 curl -s 'http://127.0.0.1:3001/analysis/spreads?timeframe=PERIOD_M15&minimumSamples=100' | python3 -m json.tool
 ```
 
-Median, 75th-percentile, and 95th-percentile spread basis points are reported
-separately. `collecting` means there is not enough evidence yet.
+Median, 75th-percentile, and 95th-percentile spread basis points are reported.
+The legacy combined fields mix provenance and may include multiple observations
+for one bucket. Use `byIngestionKind` for separate live, historical-tick,
+reconstructed historical-bar, and other summaries. `collecting` only describes
+sample count; it does not establish entry-time coverage.
 
 The spread report reads from a dedicated `spread_observations` table. On the
 first Phase 5.2 application start, the database migration copies existing live
 bid/ask observations into that table. New live snapshot batches continue to
-populate it automatically.
+populate it automatically. A later migration permits distinct ingestion kinds
+to coexist for the same source, server, symbol, timeframe, and bucket; existing
+rows are preserved. This application runs pending migrations at API startup,
+so validate the migration against a separate disposable database before using
+it on an existing database. A rollback is rejected if different kinds already
+share a bucket; it does not delete observations to make rollback possible.
 
 ## 9. Backfill historical XM tick spreads
 
@@ -434,10 +448,15 @@ Recommended first run:
 - `RequestDelayMs`: `100`
 
 The first `CopyTicksRange` request may pause while MT5 synchronizes its local
-tick database with the XM server. Available history is controlled by the
-broker. The script logs completed and failed symbols and then exits. Rerunning
+tick database with the XM server. A small requested interval can trigger a
+much larger synchronization from its earliest requested time to the present.
+Available history is controlled by the broker. The script logs completed and
+failed symbols and then exits. Rerunning
 it is safe because the database has one unique observation per source, server,
-symbol, timeframe, and M15 bucket.
+symbol, timeframe, M15 bucket, and ingestion kind. A stored historical-bar
+record no longer prevents a later historical-tick record for that bucket.
+The compact importer does not preserve all intrabar ticks, and a sample at the
+start of a requested interval is not proof that earlier ticks did not exist.
 
 Verify historical and live provenance separately:
 
@@ -465,9 +484,18 @@ pnpm test
 
 ## 10. Run the Phase 5.3 dynamic-cost diagnostic
 
-This run keeps every Strategy V1 entry and exit rule frozen. Only the execution
-cost model changes from one constant to the observed XM spread in the exact M15
-entry bucket:
+This run keeps every Strategy V1 entry and exit rule frozen. Historical spread
+costs now require a `historical-tick` observation at exactly the nominal M15
+entry millisecond. Matching the bucket alone is insufficient. A missing or
+later observation causes an HTTP 400 error instead of using a full-window
+percentile. Most sampled ticks arrive after their bucket opens, so an error is
+expected unless exact timestamp evidence exists for every simulated entry.
+
+This conservative timing gate is not a tick-accurate execution simulator. It
+does not prove that the candle-open price matches the quote, that intrabar
+stop/target order is known, or that spread, slippage and other costs are fully
+modeled. A realistic next-tick entry requires explicit tick-time price and exit
+modeling. The fixed-cost mode remains a research assumption, not observed cost.
 
 ```bash
 curl -sS -X POST http://127.0.0.1:3001/backtests/trend-pullback \
@@ -503,19 +531,19 @@ PY
 
 For each trade, Phase 5.3 records:
 
-- the exact spread basis points and whether it came from historical ticks,
-  live collection, or fallback;
+- the spread basis points of a historical tick observed at the nominal entry
+  millisecond;
 - spread cost converted into the trade's stop-risk unit (`costR`);
 - gross R before costs and net R after costs;
 - long/short direction, raw broker-timestamp hour, ATR percentage, RSI, and H1
   and H4 EMA separation.
 
 The response aggregates those fields by direction, hour, winners versus
-losers, and market context. If an exact entry bucket is absent, the resolver
-uses the 75th-percentile spread from that symbol's selected backtest window and
-counts it as `fallback-p75`. When fewer than 95% of trades have exact matches,
-the public conclusion becomes `insufficient-spread-coverage`; the statistical
-result remains visible separately as `statisticalConclusion` for diagnosis.
+losers, and market context. The historical-spread mode no longer substitutes
+the selected window's P75 spread: that calculation could include observations
+made after an earlier trade. Missing exact evidence fails the request closed.
+Existing reports created under the previous matching and fallback rules should
+not be treated as validated execution-cost estimates.
 
 Do not tune Strategy V1 from these slices. Their purpose is to explain where
 the rejected baseline loses money and to define a distinct Strategy V2
@@ -746,8 +774,8 @@ Strategy constants are frozen in code and cannot be changed through the API:
 - timeout: `20` M15 bars;
 - at most one trade per broker day;
 - conservative stop-first treatment of same-bar stop/target collisions;
-- historical spread cost from the exact entry bucket, with the existing P75
-  fallback and a minimum `95%` exact-match gate.
+- historical spread cost requires a historical tick at the nominal entry
+  millisecond; missing evidence fails closed with no full-window fallback.
 
 The reference range must contain all 28 consecutive M15 bars. Incomplete days
 are skipped rather than repaired or synthesized. “Broker hour” is a label for

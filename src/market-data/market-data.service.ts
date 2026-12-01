@@ -429,11 +429,27 @@ export class MarketDataService {
       .createQueryBuilder('spread')
       .select('spread.symbol', 'symbol')
       .addSelect('spread.timeframe', 'timeframe')
-      .addSelect('COUNT(*)', 'spreadCount')
+      // Several ingestion kinds may describe one candle. Only count a bucket
+      // once, and only if its matching candle is actually present.
+      .addSelect(
+        'COUNT(DISTINCT (spread.source, spread.server, spread.bucketOpenTime))',
+        'spreadCount',
+      )
+      .innerJoin(
+        MarketCandleEntity,
+        'matchedCandle',
+        'matchedCandle.source = spread.source AND ' +
+          'matchedCandle.server = spread.server AND ' +
+          'matchedCandle.symbol = spread.symbol AND ' +
+          'matchedCandle.timeframe = spread.timeframe AND ' +
+          'matchedCandle.openTime = spread.bucketOpenTime',
+      )
       .where('spread.symbol IN (:...symbols)', { symbols })
       .andWhere('spread.timeframe IN (:...timeframes)', {
         timeframes: RESEARCH_REQUIRED_TIMEFRAMES.map((item) => item.timeframe),
       })
+      .andWhere('spread.spreadBps > 0')
+      .andWhere("spread.spreadBps < 'Infinity'::double precision")
       .groupBy('spread.symbol')
       .addGroupBy('spread.timeframe')
       .getRawMany();
@@ -534,6 +550,11 @@ export class MarketDataService {
         minimumSpreadCoveragePercent: MINIMUM_SPREAD_COVERAGE_PERCENT,
         maximumMarginSharePercent: 50,
         maximumOnePercentMoveRiskPercent: 5,
+      },
+      evidenceScope: {
+        spreadCoverage: 'distinct-matching-candle-buckets-positive-finite-spread-any-ingestion-kind',
+        entryTimeSpreadCoverage: 'not-evaluated',
+        tickLevelExecution: 'not-evaluated',
       },
       summary: {
         catalogReadyCount: instruments.filter((item) => item.catalogReady).length,
