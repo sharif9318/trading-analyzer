@@ -1,0 +1,528 @@
+// Build with build_agreement.py. The generated model stays local and private.
+#property strict
+#property indicator_chart_window
+#property indicator_plots 0
+#property indicator_buffers 0
+#property version "1.00"
+#property description "EURUSD Agreement research. Demo only. Paper quotes, no orders."
+
+// BEGIN CORE
+// MODEL DATA
+struct Setup
+{
+   int side;
+   double boundary,atr,rf,lr,move,tp;
+   bool selected;
+};
+
+bool ValidPrice(double x) { return MathIsValidNumber(x) && x>0; }
+bool GoodTick(const MqlTick &q)
+{
+   return q.time_msc>0 && ValidPrice(q.bid) && ValidPrice(q.ask) && q.ask>q.bid;
+}
+
+// Index zero is oldest. The only inputs are already completed candles.
+bool History(const MqlRates &bars[],int n,long last,int step)
+{
+   if(n<500 || bars[n-1].time!=last) return false;
+   for(int i=0;i<n;i++)
+   {
+      long t=(long)bars[i].time;
+      if(t<=0 || t%step!=0 || (i>0 && (long)bars[i-1].time>=t)) return false;
+      if(i>=n-28800/step && t!=last-(long)(n-1-i)*step) return false;
+      if(!ValidPrice(bars[i].low) || !ValidPrice(bars[i].high) ||
+         !ValidPrice(bars[i].close) || !ValidPrice(bars[i].open) ||
+         bars[i].low>MathMin(bars[i].open,bars[i].close) ||
+         bars[i].high<MathMax(bars[i].open,bars[i].close)) return false;
+   }
+   return true;
+}
+
+double Atr(const MqlRates &b[],int end)
+{
+   int start=end-499;
+   double a=0;
+   for(int i=start;i<=end;i++)
+   {
+      double tr=b[i].high-b[i].low;
+      if(i>start) tr=MathMax(b[i].high,b[i-1].close)-MathMin(b[i].low,b[i-1].close);
+      if(i<start+14) a+=tr;
+      if(i==start+13) a/=14;
+      if(i>=start+14) a+=(tr-a)*(1.0/14);
+   }
+   return a;
+}
+
+double Forest(const double &x[],int first,int width)
+{
+   double sum=0;
+   for(int i=0;i<300;i++)
+   {
+      int base=first+i*width, pos=base;
+      while(Features[pos]>=0)
+      {
+         bool right=(double)(float)x[Features[pos]]>Values[pos];
+         pos=base+2*(pos-base)+(right ? 2 : 1);
+      }
+      sum+=Values[pos];
+   }
+   return sum/300;
+}
+
+// -1 invalid data, 0 inside range, 1 earlier break, 2 EMA mismatch, 3 scored.
+int Scan(const MqlRates &m[],int n,const MqlRates &h[],int nh,long bar,Setup &s)
+{
+   int slot=(int)((bar%86400)/900);
+   if(slot<33 || slot>68 || bar%900!=0) return -1;
+   if(!History(m,n,bar-900,900) || !History(h,nh,bar-bar%3600-3600,3600)) return -1;
+   int p=n-1,j=nh-1,start=n-slot;
+   double high=0,low=m[start+4].low;
+   for(int a=4;a<slot;a++)
+   {
+      int k=start+a;
+      if((long)m[k].time!=bar-(long)(slot-a)*900) return -1;
+      if(a<32)
+      {
+         high=MathMax(high,m[k].high);
+         low=MathMin(low,m[k].low);
+      }
+      else if(k<p && (m[k].close>high || m[k].close<low)) return 1;
+   }
+   double c=m[p].close;
+   int side=(c>high ? 1 : (c<low ? -1 : 0));
+   if(side==0) return 0;
+   double ema=0,prev=0;
+   for(int a=j-499;a<=j;a++)
+   {
+      if(a<=j-450) ema+=h[a].close;
+      if(a==j-450) ema/=50;
+      if(a>j-450) ema+=(h[a].close-ema)*(2.0/51);
+      if(a==j-8) prev=ema;
+   }
+   if(side*(h[j].close-ema)<=0) return 2;
+   double atr=Atr(m,p),hourly=Atr(h,j),earlier=Atr(m,p-12);
+   if(!ValidPrice(atr) || !ValidPrice(hourly) || !ValidPrice(earlier) ||
+      m[p].spread<=0 || m[p].tick_volume<=0) return -1;
+   double vol[20],slots[20];
+   int used=0;
+   for(int i=p-1;i>=499 && used<20;i--)
+   {
+      if(m[i].time%86400!=m[p].time%86400) continue;
+      slots[used]=Atr(m,i);
+      vol[used]=(double)m[i].tick_volume;
+      if(!ValidPrice(slots[used]) || vol[used]<=0) return -1;
+      used++;
+   }
+   if(used!=20) return -1;
+   ArraySort(slots);
+   ArraySort(vol);
+   double bound=side>0 ? high : low;
+   double spread=m[p].spread*0.00001;
+   double estimate=c+(side>0 ? spread : 0);
+   double risk=MathMax(side*(estimate-bound),.75*atr);
+   double width=m[p].high-m[p].low;
+   double path=0,top=m[p].high,bottom=m[p].low;
+   for(int i=p-5;i<=p;i++)
+   {
+      top=MathMax(top,m[i].high);
+      bottom=MathMin(bottom,m[i].low);
+      if(i>p-4) path+=MathAbs(m[i].close-m[i-1].close);
+   }
+   double x[14];
+   x[0]=spread/risk;
+   x[1]=side*(c-bound)/atr;
+   x[2]=side*(h[j].close-ema)/hourly;
+   x[3]=(width>0 ? (side>0 ? c-m[p].low : m[p].high-c)/width : .5);
+   x[4]=side*(c-m[p-4].close)/MathMax(1e-10,path);
+   x[5]=MathLog(atr/((slots[9]+slots[10])/2));
+   x[6]=MathLog(((double)m[p].tick_volume+1)/((vol[9]+vol[10])/2+1));
+   x[7]=side;
+   x[8]=slot/4.0-8;
+   x[9]=side*(c-m[p].open)/atr;
+   x[10]=(top-bottom)/atr;
+   x[11]=MathLog(atr/earlier);
+   x[12]=side*(ema-prev)/atr;
+   x[13]=atr/risk;
+   for(int i=0;i<14;i++) if(!MathIsValidNumber(x[i])) return -1;
+   double score=Policy[2];
+   for(int i=0;i<6;i++) score+=Slope[i]*((x[i]-Center[i])/Scale[i]);
+   s.side=side;
+   s.boundary=bound;
+   s.atr=atr;
+   s.rf=Forest(x,0,7);
+   s.lr=1.0/(1.0+MathExp(-score));
+   s.selected=s.rf>=Policy[0] && s.lr>=Policy[1];
+   s.move=Forest(x,2100,15);
+   double scaled=1.5*s.move/Policy[3];
+   s.tp=.75;
+   for(int k=4;k<=10;k++)
+      if(MathAbs(scaled-k*.25)<MathAbs(scaled-s.tp)) s.tp=k*.25;
+   return 3;
+}
+
+double EntryPrice(const Setup &s,const MqlTick &q) { return s.side>0 ? q.ask : q.bid; }
+double Risk(const Setup &s,const MqlTick &q)
+{
+   return MathMax(.75*s.atr,s.side*(EntryPrice(s,q)-s.boundary));
+}
+
+struct Window
+{
+   long last,stop;
+   bool observed,entered;
+   double peak,mark,opening;
+};
+
+bool Later(long bar,long seenMs,long savedMs,long entryMs)
+{
+   return bar>0 && bar%900==0 && bar*1000<=seenMs && seenMs<=savedMs &&
+          savedMs<entryMs && entryMs<bar*1000+30000;
+}
+
+// One complete bar at a time. Continue checking after either exit.
+bool Include(const Setup &s,const MqlTick &at,const MqlTick &fill,const MqlRates &b,
+             long start,const MqlTick &ticks[],int n,Window &w)
+{
+   if(n<=0 || n>200000 || (long)b.time*1000!=start) return false;
+   double hi=ticks[0].bid,lo=hi;
+   for(int k=0;k<n;k++)
+   {
+      long ms=ticks[k].time_msc;
+      if(!GoodTick(ticks[k]) || ms<start || ms>=start+900000 || ms<=w.last) return false;
+      if(w.last==0)
+      {
+         if(ms>=start+30000) return false;
+         w.opening=(ticks[k].ask-ticks[k].bid)/Risk(s,ticks[k]);
+      }
+      w.last=ms;
+      hi=MathMax(hi,ticks[k].bid);
+      lo=MathMin(lo,ticks[k].bid);
+      if(ms==at.time_msc) w.observed=(ticks[k].bid==at.bid && ticks[k].ask==at.ask);
+      if(ms==fill.time_msc) w.entered=(ticks[k].bid==fill.bid && ticks[k].ask==fill.ask);
+      if(!w.entered || w.stop>0) continue;
+      double exitPrice=s.side>0 ? ticks[k].bid : ticks[k].ask;
+      w.mark=s.side*(exitPrice-EntryPrice(s,fill))/Risk(s,fill);
+      if(w.mark<=-1+1e-10) w.stop=ms;
+      else w.peak=MathMax(w.peak,w.mark);
+   }
+   return b.open==ticks[0].bid && b.close==ticks[n-1].bid && b.low==lo && b.high==hi;
+}
+
+double Pay(const Window &w,double target)
+{
+   return w.peak>=target-1e-10 ? target : w.mark;
+}
+// END CORE
+
+const string Build="@BUILD@";
+const string Panel="TA.EURUSD.Agreement.Paper.";
+int journal=INVALID_HANDLE,stage=0;
+int completed=0,picks=0,hits=0,poolHits=0,unresolved=0;
+double fixedNet=0,scaledNet=0;
+long lastBar=0,barTime=0,committed=0;
+bool ownsPanel=false,disabled=false;
+Setup signal;
+MqlTick observed,price;
+Window outcome;
+
+bool ContextOK()
+{
+   string expert;
+   return _Symbol=="EURUSD" && _Period==PERIOD_M15 && _Digits==5 &&
+          AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_DEMO &&
+          AccountInfoString(ACCOUNT_SERVER)=="XMGlobal-MT5 5" &&
+          SymbolInfoInteger(_Symbol,SYMBOL_CHART_MODE)==SYMBOL_CHART_MODE_BID &&
+          !MQLInfoInteger(MQL_TESTER) && ChartGetString(0,CHART_EXPERT_NAME,expert) &&
+          expert=="";
+}
+
+bool MakePanel()
+{
+   for(int i=0;i<=6;i++) if(ObjectFind(0,Panel+(string)i)>=0) return false;
+   ownsPanel=true;
+   for(int i=0;i<=6;i++)
+   {
+      string key=Panel+(string)i;
+      if(!ObjectCreate(0,key,i==0 ? OBJ_RECTANGLE_LABEL : OBJ_LABEL,0,0,0)) return false;
+      ObjectSetInteger(0,key,OBJPROP_XDISTANCE,i==0 ? 12 : 26);
+      ObjectSetInteger(0,key,OBJPROP_YDISTANCE,i==0 ? 30 : 42+(i-1)*24);
+      ObjectSetInteger(0,key,OBJPROP_SELECTABLE,false);
+      if(i==0)
+      {
+         ObjectSetInteger(0,key,OBJPROP_XSIZE,508);
+         ObjectSetInteger(0,key,OBJPROP_YSIZE,160);
+         ObjectSetInteger(0,key,OBJPROP_BGCOLOR,C'17,30,44');
+         ObjectSetInteger(0,key,OBJPROP_BORDER_TYPE,BORDER_FLAT);
+         ObjectSetInteger(0,key,OBJPROP_COLOR,C'47,76,96');
+      }
+      else
+      {
+         ObjectSetString(0,key,OBJPROP_FONT,"Arial");
+         ObjectSetInteger(0,key,OBJPROP_FONTSIZE,i==2 ? 11 : 9);
+         ObjectSetInteger(0,key,OBJPROP_COLOR,i==1 ? clrAquamarine : (i>4 ? clrLightSteelBlue : clrWhiteSmoke));
+      }
+   }
+   ObjectSetString(0,Panel+"1",OBJPROP_TEXT,"EURUSD   /   AGREEMENT     |     PAPER ONLY     |     NO ORDERS");
+   return true;
+}
+
+void Show(string state,string detail,string note)
+{
+   if(!ownsPanel) return;
+   ObjectSetString(0,Panel+"2",OBJPROP_TEXT,state);
+   ObjectSetString(0,Panel+"3",OBJPROP_TEXT,detail);
+   ObjectSetString(0,Panel+"4",OBJPROP_TEXT,note);
+   ObjectSetString(0,Panel+"5",OBJPROP_TEXT,
+      StringFormat("Session    Checked %d    Picks %d    1.5R hits %d    Missed %d    Unknown %d",
+                   completed,picks,hits,poolHits-hits,unresolved));
+   ObjectSetString(0,Panel+"6",OBJPROP_TEXT,
+      StringFormat("Picks after 0.50 pip extra    Fixed %+.2fR    Scaled %+.2fR",fixedNet,scaledNet));
+   ChartRedraw(0);
+}
+
+bool OpenJournal()
+{
+   string file="EURUSDAgreementPaper_"+IntegerToString((long)TimeLocal())+"_"+(string)GetTickCount64()+".csv";
+   if(FileIsExist(file)) return false;
+   journal=FileOpen(file,FILE_READ|FILE_WRITE|FILE_CSV|FILE_ANSI|FILE_SHARE_READ,',');
+   if(journal==INVALID_HANDLE || FileSize(journal)!=0) return false;
+   return FileWrite(journal,"build","server","symbol","event","bar","seen_ms","side",
+                    "forest","logistic","selected","target_R","atr","boundary","commit_ms",
+                    "entry_ms","bid","ask","risk_pips","open_fraction","peak","stop_ms",
+                    "mark_R","fixed_R","scaled_R","detail")>0;
+}
+
+bool Log(string eventName,string detail="")
+{
+   if(journal==INVALID_HANDLE || disabled) return false;
+   bool decision=stage>=1,priced=stage==2,checked=(eventName=="CHECKED");
+   ResetLastError();
+   uint wrote=FileWrite(journal,Build,"XMGlobal-MT5 5","EURUSD",eventName,barTime,observed.time_msc,
+      decision ? (string)signal.side : "",decision ? DoubleToString(signal.rf,16) : "",
+      decision ? DoubleToString(signal.lr,16) : "",decision ? (signal.selected ? "1" : "0") : "",
+      decision ? DoubleToString(signal.tp,2) : "",decision ? DoubleToString(signal.atr,16) : "",
+      decision ? DoubleToString(signal.boundary,5) : "",priced ? (string)committed : "",
+      priced ? (string)price.time_msc : "",priced ? DoubleToString(price.bid,5) : "",
+      priced ? DoubleToString(price.ask,5) : "",priced ? DoubleToString(Risk(signal,price)*10000,10) : "",
+      checked ? DoubleToString(outcome.opening,12) : "",checked ? DoubleToString(outcome.peak,14) : "",
+      checked ? (string)outcome.stop : "",checked ? DoubleToString(outcome.mark,14) : "",
+      checked ? DoubleToString(Pay(outcome,1.5),14) : "",
+      checked ? DoubleToString(Pay(outcome,signal.tp),14) : "",detail);
+   FileFlush(journal);
+   if(wrote==0 || GetLastError()!=0)
+   {
+      disabled=true;
+      Show("Paused   /   Cannot write evidence","Check MQL5/Files and reattach.","Unfinished observations stay unknown.");
+      return false;
+   }
+   return true;
+}
+
+void Unknown(string reason)
+{
+   unresolved++;
+   if(Log("UNKNOWN",reason))
+      Show("Unresolved   /   "+reason,"No outcome assigned.","Waiting for a new completed M15 bar.");
+   stage=0;
+}
+
+string VerifyWindow()
+{
+   if(!Later(barTime,observed.time_msc,committed,price.time_msc)) return "entry_time";
+   MqlRates m[];
+   ResetLastError();
+   int count=CopyRates(_Symbol,PERIOD_M15,(datetime)barTime,(datetime)(barTime+18000-1),m);
+   if(GetLastError()!=0 || count!=20 || ArraySize(m)!=20) return "bars_unavailable";
+   ZeroMemory(outcome);
+   MqlTick ticks[];
+   for(int i=0;i<20;i++)
+   {
+      if(IsStopped() || !TerminalInfoInteger(TERMINAL_CONNECTED) || !ContextOK()) return "interrupted";
+      long start=(barTime+i*900)*1000;
+      ResetLastError();
+      int n=CopyTicksRange(_Symbol,ticks,COPY_TICKS_INFO,(ulong)start,(ulong)(start+899999));
+      int err=GetLastError();
+      if(n<=0 || err!=0 || n>200000 || ArraySize(ticks)!=n) return "incomplete_ticks";
+      if(!Include(signal,observed,price,m[i],start,ticks,n,outcome)) return "quote_or_bar_mismatch";
+   }
+   if(!outcome.observed || !outcome.entered) return "observed_prices_missing";
+   if(!ContextOK() || !TerminalInfoInteger(TERMINAL_CONNECTED)) return "interrupted";
+   return "";
+}
+
+void Finish()
+{
+   string error=VerifyWindow();
+   if(error!="") { Unknown(error); return; }
+   if(Log("CHECKED"))
+   {
+      completed++;
+      bool hit=outcome.peak>=1.5-1e-10;
+      if(hit) poolHits++;
+      if(signal.selected)
+      {
+         picks++;
+         if(hit) hits++;
+         double cost=.00005/Risk(signal,price);
+         fixedNet+=Pay(outcome,1.5)-cost;
+         scaledNet+=Pay(outcome,signal.tp)-cost;
+      }
+      string label=signal.selected ? "Paper selection" : "Skipped   /   comparison only";
+      Show(label+"   /   20 bars verified",
+           StringFormat("After 0.05R    Fixed %+.2fR    Scaled %+.2fR",
+                        Pay(outcome,1.5)-.05,Pay(outcome,signal.tp)-.05),
+           "Simulated result. Waiting for the next session.");
+   }
+   stage=0;
+}
+
+int Evaluate(long bar)
+{
+   MqlRates m[],h[];
+   ResetLastError();
+   int n=CopyRates(_Symbol,PERIOD_M15,(datetime)(bar-1),3000,m);
+   if(GetLastError()!=0 || n!=3000 || ArraySize(m)!=n) return -1;
+   ResetLastError();
+   int nh=CopyRates(_Symbol,PERIOD_H1,(datetime)(bar-bar%3600-3600),500,h);
+   if(GetLastError()!=0 || nh!=500 || ArraySize(h)!=nh) return -1;
+   return Scan(m,n,h,nh,bar,signal);
+}
+
+void Decide(const MqlTick &q)
+{
+   barTime=lastBar;
+   observed=q;
+   if(!GoodTick(q) || q.time_msc>=barTime*1000+30000) { Unknown("late_or_invalid"); return; }
+   int code=Evaluate(barTime);
+   if(code<0) { Unknown("invalid_history"); return; }
+   if(code<3)
+   {
+      string status=code==2 ? "EMA_REJECT" : (code==1 ? "EARLIER_BREAK" : "INSIDE");
+      if(!Log("SCAN",status)) return;
+      Show(code==0 ? "Watching for the first breakout" : "No further setup today",
+           code==2 ? "The completed H1 trend did not confirm." : "Only the first close outside the range counts.",
+           "Last check   "+TimeToString((datetime)barTime,TIME_DATE|TIME_MINUTES)+"   broker time");
+      return;
+   }
+   stage=1;
+   if(!Log("DECISION")) return;
+   // Capture the latest known timestamp only AFTER flushing the decision.
+   MqlTick current;
+   if(!SymbolInfoTick(_Symbol,current) || !GoodTick(current) || current.time_msc<q.time_msc ||
+      current.time_msc>=barTime*1000+30000) { Unknown("decision_delay"); return; }
+   committed=current.time_msc;
+   Show(signal.selected ? "Agreement   /   waiting for a later quote" : "Skip   /   tracking for recall",
+        StringFormat("Forest %.4f    Logistic %.4f",signal.rf,signal.lr),
+        "No paper entry yet.");
+}
+
+void Observe(const MqlTick &q)
+{
+   if(!Later(barTime,observed.time_msc,committed,q.time_msc) || !GoodTick(q))
+      { Unknown("missing_later_price"); return; }
+   price=q;
+   stage=2;
+   if(!Log("ENTRY")) return;
+   double at=EntryPrice(signal,q),r=Risk(signal,q);
+   string label=signal.selected ? (signal.side>0 ? "Paper long" : "Paper short") : "Skipped   /   tracking only";
+   if(q.ask-q.bid>=r*(1-1e-10)) label+="   /   immediate stop";
+   Show(label+"   "+TimeToString((datetime)barTime,TIME_DATE|TIME_MINUTES),
+        StringFormat("Paper reference %.5f    Risk %.2f pips    Spread %.2f pips",at,10000*r,10000*(q.ask-q.bid)),
+        StringFormat("Replay levels    Stop %.5f    Fixed %.5f    Scaled %.5f",
+                     at-signal.side*r,at+signal.side*1.5*r,at+signal.side*signal.tp*r));
+}
+
+void Update()
+{
+   if(disabled) return;
+   if(!ContextOK())
+   {
+      if(stage>0) Unknown("context_changed");
+      disabled=true;
+      Show("Stopped   /   wrong chart or account","Use an empty EURUSD M15 chart on server 5 demo.","Reattach when ready.");
+      return;
+   }
+   if(!TerminalInfoInteger(TERMINAL_CONNECTED))
+   {
+      if(stage>0) Unknown("disconnected");
+      if(lastBar!=0) Show("Disconnected","Waiting to reconnect. No catch-up trades.","Pending observations remain unknown.");
+      lastBar=0;
+      return;
+   }
+   MqlTick q;
+   if(!SymbolInfoTick(_Symbol,q) || q.time_msc<=0) return;
+   long nextBar=q.time_msc/900000*900;
+   if(lastBar==0)
+   {
+      lastBar=nextBar;
+      barTime=nextBar;
+      observed=q;
+      if(Log("START"))
+         Show("Ready   /   waiting for a new M15 bar","First breakout scan from 08:15 to 17:00 broker time.",
+              "No historical entries. Leave the chart open.");
+      return;
+   }
+   if(nextBar<lastBar) { if(stage>0) Unknown("clock_reversed"); return; }
+   if(stage==1)
+   {
+      if(q.time_msc<committed) { Unknown("clock_reversed"); return; }
+      if(q.time_msc>committed) Observe(q);
+   }
+   if(stage==2 && nextBar>=barTime+18000)
+   {
+      Finish();
+      if(nextBar/86400==barTime/86400) { lastBar=nextBar; return; }
+   }
+   if(nextBar<=lastBar || disabled) return;
+   long preceding=lastBar;
+   lastBar=nextBar;
+   if(stage!=0) return;
+   int slot=(int)((nextBar%86400)/900);
+   if(slot<33 || slot>68) return;
+   if(nextBar-preceding!=900)
+   {
+      barTime=nextBar;
+      observed=q;
+      Unknown("bar_gap");
+      return;
+   }
+   Decide(q);
+}
+
+int OnInit()
+{
+   if(!ContextOK() || !TerminalInfoInteger(TERMINAL_CONNECTED))
+   {
+      Print("Requires a separate connected XMGlobal-MT5 5 demo EURUSD M15 bid chart without an EA.");
+      return INIT_FAILED;
+   }
+   if(!MakePanel() || !OpenJournal() || !EventSetTimer(2)) return INIT_FAILED;
+   // Request local series before a possible decision. Evaluate rechecks every bar.
+   MqlRates warm[];
+   CopyRates(_Symbol,PERIOD_M15,1,3000,warm);
+   CopyRates(_Symbol,PERIOD_H1,1,500,warm);
+   Show("Starting","Waiting for a demo price.","No orders will be sent.");
+   Update();
+   return INIT_SUCCEEDED;
+}
+
+int OnCalculate(const int rates_total,const int prev_calculated,const int begin,const double &data[])
+{
+   Update();
+   return rates_total;
+}
+void OnTimer() { Update(); }
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   if(journal!=INVALID_HANDLE)
+   {
+      if(stage>0 && !disabled) Unknown("detached");
+      FileClose(journal);
+      journal=INVALID_HANDLE;
+   }
+   if(ownsPanel)
+      for(int i=0;i<=6;i++) ObjectDelete(0,Panel+(string)i);
+   ownsPanel=false;
+}

@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { snapshot, summarize } = require('./report-153.cjs');
+const { snapshot, summarize, pipSensitivity } = require('./report-153.cjs');
 const { missed } = snapshot();
 const fields = QuoteCoverage.header.split(',');
 const csv = (...rows) => [QuoteCoverage.header, ...rows.map(row => row.join(','))].join('\r\n');
@@ -52,6 +52,9 @@ test('partial batches and successful retries are order independent and never dou
   assert.equal(report.quotes.skipped.stops, 1);
   assert.deepEqual(report.rules.Agreement.recallAllQuoteBounds, [5 / 119, 5 / 15]);
   assert.equal(report.takeAll153, null);
+  assert.equal(report.skippedOnly, null);
+  assert.equal(report.fullPoolAlternatives, null);
+  assert.equal(report.skippedCandleToQuote, null);
 });
 
 test('wrong identities, assignment changes, incomplete history and conflicts fail closed', () => {
@@ -72,10 +75,57 @@ test('complete coverage uses timeout marks and stop overshoot, keeping the origi
   assert.equal(report.quotes.checked, 153);
   assert.equal(report.takeAll153.taken, 153);
   assert.equal(report.takeAll153.hits, 14);
+  assert.equal(report.skippedOnly.hits, 0);
+  assert.equal(report.skippedOnly.taken, 107);
+  assert.equal(report.skippedOnly.recallAll, 0);
   assert.deepEqual(report.rules.Forest.recallAllQuoteBounds, [1, 1]);
   assert.equal(report.rules['Follow-through'].taken, 15);
   for (const key of ['fixedNetR', 'scaledNetR']) {
     const expected = report.rules.Forest[key] + 106 * (.25 - .05) - 1.2 - .05;
     assert.ok(Math.abs(report.takeAll153[key] - expected) < 1e-9);
   }
+  const costR = rows.reduce((sum, row) => sum + .5 / Number(row[fields.indexOf('risk_pips')]), 0);
+  const fixed = report.skippedOnly.pipSensitivity.fixed;
+  assert.ok(Math.abs(fixed.scenarios[1].netR - (106 * .25 - 1.2 - costR)) < 1e-9);
+});
+
+test('pip scenarios apply each selected risk exactly once and track drawdown from zero', () => {
+  const rows = [
+    { kept: true, risk: 2, gross: -1 },
+    { kept: false, risk: 1, gross: 10 },
+    { kept: true, risk: 4, gross: 1.5 }
+  ];
+  const fees = pipSensitivity({ rows });
+  assert.equal(fees.beforeExtraR, .5);
+  assert.equal(fees.breakEvenExtraPips, .5 / .75);
+  assert.deepEqual(fees.scenarios[1], { extraPips: .5, netR: .125, maxDrawdownR: 1.25 });
+  assert.equal(pipSensitivity({ rows: rows.slice(0, 1) }).breakEvenExtraPips, null);
+  for (const risk of [0, -1, undefined, Infinity]) {
+    assert.throws(() => pipSensitivity({ rows: [{ ...rows[0], risk }] }), /positive quote risk/);
+  }
+});
+
+test('changing all skipped outcomes changes full recall but never the calibrated decisions', () => {
+  const run = result => summarize([csv(...missed.map((_, i) => sample(i + 1, result)).reverse())]);
+  const wins = run('target'), losses = run('stop');
+  assert.deepEqual(wins.skippedCandleToQuote, {
+    'target -> target': 22, 'ambiguous -> target': 3, 'stop -> target': 82
+  });
+  assert.equal(wins.skippedOnly.recallAll, 107 / 121);
+  assert.equal(losses.skippedOnly.fixedNetR.toFixed(2), '-133.75');
+  assert.deepEqual(Object.keys(wins.fullPoolAlternatives).sort(),
+    ['blend', 'context_forest', 'context_logistic', 'two_stage']);
+  for (const [name, a] of Object.entries(wins.fullPoolAlternatives)) {
+    const b = losses.fullPoolAlternatives[name];
+    assert.equal(a.chosenInCalibration, name === 'blend');
+    assert.equal(a.taken, b.taken);
+    assert.equal(a.fromSkipped, b.fromSkipped);
+    assert.equal(a.hitsFromSkipped, a.fromSkipped);
+    assert.equal(b.hitsFromSkipped, 0);
+    assert.equal(a.hits - b.hits, a.fromSkipped);
+    assert.equal(a.recallAll, a.hits / 121);
+    assert.equal(b.recallAll, b.hits / 14);
+  }
+  assert.equal(wins.fullPoolAlternatives.blend.taken, 15);
+  assert.equal(wins.fullPoolAlternatives.blend.fromSkipped, 4);
 });
