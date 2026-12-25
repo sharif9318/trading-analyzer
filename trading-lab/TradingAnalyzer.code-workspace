@@ -1,0 +1,52 @@
+{
+  "folders": [
+    { "name": "Trading Analyzer", "path": ".." }
+  ],
+  "extensions": {
+    "recommendations": ["OpenAI.chatgpt"]
+  },
+  "settings": {
+    "files.watcherExclude": {
+      "**/trading-lab/EURUSD_recall/inputs/**": true,
+      "**/trading-lab/private/**": true
+    }
+  },
+  "tasks": {
+    "version": "2.0.0",
+    "tasks": [
+      {
+        "label": "Trading Analyzer — Offline checks",
+        "type": "process",
+        "command": "python3",
+        "args": ["-B", "trading-lab/doctor.py", "--test"],
+        "options": { "cwd": "${workspaceFolder}" },
+        "group": "test",
+        "problemMatcher": []
+      },
+      {
+        "label": "Trading Analyzer — Open local monitor",
+        "type": "process",
+        "command": "python3",
+        "args": ["-B", "trading-lab/monitor.py"],
+        "options": { "cwd": "${workspaceFolder}" },
+        "problemMatcher": []
+      },
+      {
+        "label": "Trading Analyzer — Rebuild dashboard",
+        "type": "process",
+        "command": "python3",
+        "args": ["-B", "trading-lab/build.py"],
+        "options": { "cwd": "${workspaceFolder}" },
+        "problemMatcher": []
+      },
+      {
+        "label": "Trading Analyzer — Verify ML baseline",
+        "type": "process",
+        "command": "python3",
+        "args": ["-B", "trading-lab/ml_env.py", "--test"],
+        "options": { "cwd": "${workspaceFolder}" },
+        "problemMatcher": []
+      }
+    ]
+  }
+}

@@ -1,0 +1,23 @@
+# Keep local market data and generated replay evidence private.
+EURUSD_recall/inputs/
+EURUSD_recall/results/
+EURUSD_recall/CheckEURUSD*.mq5
+TradingAnalyzer.html
+private/
+*.csv
+*.jsonl
+*.parquet
+*.log
+*.dump
+*.partial
+*.joblib
+*.pkl
+*.pt
+*.onnx
+*.ex5
+*.env
+.env*
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store

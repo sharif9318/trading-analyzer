@@ -1,0 +1,9 @@
+# Additional experiment after the cutoff test
+
+Lowering the old threshold alone exposed many more false positives on the 46 before it captured the ninth target. Keep the hard agreement cases and try a small independent model on forest-only cases. The rule is exploratory and was designed after inspecting the earlier comparisons. It is not a new holdout test.
+
+For each historical year from 2024 onward, generate forest-only examples with first-stage models trained strictly before that year. Use those scores' upper-third cutoffs from that year to identify the cases that passed the forest while missing logistic qualification. Do not use outcomes to define this subgroup. These are historical calibration samples, not a simulation of live selections in that year.
+
+Use an L2 logistic classifier (C=0.1) on four pre-entry measures representing distinct conditions. They are directional H1 EMA slope over eight hours, log tick activity relative to the same broker time in the last 20 sessions, signed body divided by ATR and the last six bars' range divided by ATR. Neither model score enters this rescue model. Use only earlier years' unambiguous forest-only cases. Take the highest third by specialist score as the design target. Freeze the threshold at the upper third of those prior forest-only scores, including ties. This distribution is in-sample for the specialist, so its precision is measured only in a later year. For 2025 use 2024, for 2026 pool 2024 and 2025. Do not assume an exact acceptance rate in the next year. Report the additional hits and misses separately.
+
+A further reference for changing score distributions uses a trailing cutoff. Start with the same previous forest-only scores and append each new forest-only score only after the decision. Compute the upper-third cutoff on the last 25 scores. This rule never uses an evaluation outcome as an input. No threshold selection based on which version appears better.
